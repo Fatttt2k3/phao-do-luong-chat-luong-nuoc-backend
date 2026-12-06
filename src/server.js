@@ -265,7 +265,7 @@ app.get("/api/ai/diagnose", async (req, res) => {
   try {
     const deviceId = String(req.query?.device_id || "PHAO_01").trim();
     const [rows, cfg] = await Promise.all([
-      getTelemetryRows(deviceId, 60),
+      getTelemetryRows(deviceId, 120),
       loadDeviceConfig(deviceId)
     ]);
     const data = await runGeminiDiagnosis({ deviceId, rows, thresholds: cfg.thresholds });
