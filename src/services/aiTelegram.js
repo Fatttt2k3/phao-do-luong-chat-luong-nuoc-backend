@@ -4,17 +4,20 @@ const DEFAULT_CHAT_ID = String(process.env.TELEGRAM_CHAT_ID || "").trim();
 
 const PREFERRED_MODELS = [
   String(process.env.GEMINI_MODEL || "").trim(),
-  "gemini-2.5-flash",
+  "gemini-3.5-flash-lite",
   "gemini-2.0-flash",
   "gemini-1.5-flash"
 ].filter((v, idx, arr) => v && arr.indexOf(v) === idx);
 
-function isTransientHighDemand(status, bodyText = "") {
+function isTransientOrFallbackError(status, bodyText = "") {
   const lower = String(bodyText || "").toLowerCase();
   return (
+    status === 404 ||
     status === 429 ||
-    status === 503 ||
     status === 500 ||
+    status === 503 ||
+    lower.includes("not_found") ||
+    lower.includes("no longer available") ||
     lower.includes("high demand") ||
     lower.includes("overloaded") ||
     lower.includes("unavailable") ||
@@ -86,7 +89,7 @@ async function callGeminiWithModel(modelName, promptText) {
   if (!res.ok) {
     const err = new Error(rawText || `Gemini HTTP ${res.status}`);
     err.status = res.status;
-    err.transient = isTransientHighDemand(res.status, rawText);
+    err.shouldTryNext = isTransientOrFallbackError(res.status, rawText);
     throw err;
   }
 
@@ -135,7 +138,7 @@ export async function runGeminiDiagnosis({ deviceId, rows = [], thresholds = {} 
       return await callGeminiWithModel(modelName, promptText);
     } catch (err) {
       lastErr = err;
-      if (!err.transient) break;
+      if (!err.shouldTryNext) break;
     }
   }
 
@@ -143,7 +146,9 @@ export async function runGeminiDiagnosis({ deviceId, rows = [], thresholds = {} 
     deviceId,
     rows,
     thresholds,
-    note: lastErr?.transient ? "Gemini đang tải cao — dùng đánh giá dự phòng" : (lastErr?.message || "Lỗi Gemini")
+    note: lastErr?.shouldTryNext
+      ? "Các model tạm thời không khả dụng — dùng đánh giá dự phòng"
+      : (lastErr?.message || "Lỗi Gemini")
   });
 }
 
