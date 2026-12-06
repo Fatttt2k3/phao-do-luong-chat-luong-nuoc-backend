@@ -2,40 +2,49 @@ import "dotenv/config";
 import express from "express";
 import cors from "cors";
 import mongoose from "mongoose";
-import {
-  evaluateThresholds,
-  sendTelegramMessage,
-  formatAlertTelegram,
-  formatReportTelegram,
-  formatDiagnosisTelegram,
-  diagnoseWithGemini
-} from "./services/aiTelegram.js";
+import { runGeminiDiagnosis, sendTelegramMessage } from "./services/aiTelegram.js";
 
 const app = express();
 const PORT = Number(process.env.PORT || 4000);
-const DEVICE_API_KEY = String(process.env.DEVICE_API_KEY || "").trim();
+const MONGODB_URI = String(process.env.MONGODB_URI || "").trim();
 
 app.use(cors());
 app.use(express.json({ limit: "2mb" }));
 
+let mongoConnected = false;
+
+const memoryStore = {
+  telemetry: new Map(), // device_id -> array of readings
+  configs: new Map()    // device_id -> config object
+};
+
 const DEFAULT_THRESHOLDS = {
-  temp_c: { min: 25, max: 32 },
+  temp_c: { min: 25.0, max: 32.0 },
   ph: { min: 6.5, max: 8.5 },
   tds_ppm: { min: 100, max: 1000 },
   turbidity_ntu: { min: 0, max: 50 }
 };
 
-// MongoDB Schemas
+function defaultConfig(deviceId) {
+  return {
+    device_id: deviceId,
+    intervalSec: 5,
+    telegramChat: String(process.env.TELEGRAM_CHAT_ID || "").trim(),
+    reportEveryHours: 6,
+    thresholds: structuredClone(DEFAULT_THRESHOLDS)
+  };
+}
+
 const telemetrySchema = new mongoose.Schema(
   {
     device_id: { type: String, required: true, index: true },
-    timestamp: { type: Date, default: Date.now, index: true },
+    timestamp: { type: Date, required: true, default: Date.now, index: true },
     temp_c: { type: Number, required: true },
     ph: { type: Number, required: true },
     tds_ppm: { type: Number, required: true },
     turbidity_ntu: { type: Number, required: true }
   },
-  { versionKey: false }
+  { timestamps: true }
 );
 
 const configSchema = new mongoose.Schema(
@@ -44,78 +53,129 @@ const configSchema = new mongoose.Schema(
     intervalSec: { type: Number, default: 5 },
     telegramChat: { type: String, default: "" },
     reportEveryHours: { type: Number, default: 6 },
-    thresholds: { type: Object, default: () => ({ ...DEFAULT_THRESHOLDS }) }
+    thresholds: { type: mongoose.Schema.Types.Mixed, default: () => structuredClone(DEFAULT_THRESHOLDS) }
   },
-  { versionKey: false }
+  { timestamps: true }
 );
 
 const Telemetry = mongoose.models.Telemetry || mongoose.model("Telemetry", telemetrySchema);
 const DeviceConfig = mongoose.models.DeviceConfig || mongoose.model("DeviceConfig", configSchema);
 
-// Bộ nhớ dự phòng khi chưa kết nối được MongoDB Atlas
-const memoryStore = {
-  telemetry: new Map(),
-  configs: new Map()
-};
-
-let mongoConnected = false;
-
 async function connectMongo() {
-  const uri = String(process.env.MONGODB_URI || "").trim();
-  if (!uri) {
-    console.warn("[MongoDB] Thiếu MONGODB_URI trong .env — chạy chế độ bộ nhớ tạm.");
+  if (!MONGODB_URI) {
+    console.warn("[MongoDB] Chưa cấu hình MONGODB_URI — đang dùng bộ nhớ tạm.");
     return;
   }
   try {
-    await mongoose.connect(uri, { serverSelectionTimeoutMS: 6000 });
+    await mongoose.connect(MONGODB_URI, { serverSelectionTimeoutMS: 8000 });
     mongoConnected = true;
-    console.log("[MongoDB] Đã kết nối MongoDB Atlas thành công.");
+    console.log("[MongoDB] Đã kết nối MongoDB Atlas.");
   } catch (err) {
     mongoConnected = false;
     console.error("[MongoDB] Lỗi kết nối:", err.message);
   }
 }
 
-function defaultConfigFor(deviceId) {
+function sanitizeReading(raw, fallbackDeviceId) {
+  const deviceId = String(raw?.device_id || fallbackDeviceId || "PHAO_01").trim();
+  const parsedDate = raw?.timestamp ? new Date(raw.timestamp) : new Date();
+  const ts = Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
+
+  const temp_c = Number(raw?.temp_c);
+  const ph = Number(raw?.ph);
+  const tds_ppm = Number(raw?.tds_ppm);
+  const turbidity_ntu = Number(raw?.turbidity_ntu);
+
+  if (!deviceId || [temp_c, ph, tds_ppm, turbidity_ntu].some((n) => Number.isNaN(n))) {
+    return null;
+  }
+
   return {
     device_id: deviceId,
-    intervalSec: 5,
-    telegramChat: "",
-    reportEveryHours: 6,
-    thresholds: JSON.parse(JSON.stringify(DEFAULT_THRESHOLDS))
+    timestamp: ts,
+    temp_c,
+    ph,
+    tds_ppm,
+    turbidity_ntu
   };
 }
 
-async function getConfigByDevice(deviceId) {
+async function getTelemetryRows(deviceId, limit = 200) {
+  const safeLimit = Math.max(1, Math.min(2000, Number(limit) || 200));
   if (mongoConnected) {
-    let doc = await DeviceConfig.findOne({ device_id: deviceId }).lean();
-    if (!doc) {
-      doc = await DeviceConfig.create(defaultConfigFor(deviceId));
-      doc = doc.toObject();
-    }
-    return {
-      device_id: doc.device_id,
-      intervalSec: doc.intervalSec ?? 5,
-      telegramChat: doc.telegramChat ?? "",
-      reportEveryHours: doc.reportEveryHours ?? 6,
-      thresholds: { ...DEFAULT_THRESHOLDS, ...(doc.thresholds || {}) }
-    };
+    const docs = await Telemetry.find({ device_id: deviceId })
+      .sort({ timestamp: -1, _id: -1 })
+      .limit(safeLimit)
+      .lean();
+    return docs.reverse();
   }
-
-  if (!memoryStore.configs.has(deviceId)) {
-    memoryStore.configs.set(deviceId, defaultConfigFor(deviceId));
-  }
-  return memoryStore.configs.get(deviceId);
+  const rows = memoryStore.telemetry.get(deviceId) || [];
+  return rows.slice(-safeLimit);
 }
 
-async function saveConfigByDevice(payload) {
-  const deviceId = String(payload.device_id || "PHAO_01").trim();
+async function insertTelemetryRows(deviceId, rawRows) {
+  const cleanRows = (Array.isArray(rawRows) ? rawRows : [])
+    .map((r) => sanitizeReading(r, deviceId))
+    .filter(Boolean);
+
+  if (!cleanRows.length) return 0;
+
+  if (mongoConnected) {
+    const inserted = await Telemetry.insertMany(cleanRows, { ordered: false });
+    return inserted.length;
+  }
+
+  const existing = memoryStore.telemetry.get(deviceId) || [];
+  const merged = [...existing, ...cleanRows]
+    .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime())
+    .slice(-1000);
+  memoryStore.telemetry.set(deviceId, merged);
+  return cleanRows.length;
+}
+
+async function clearTelemetryByDevice(deviceId) {
+  if (mongoConnected) {
+    const res = await Telemetry.deleteMany({ device_id: deviceId });
+    memoryStore.telemetry.delete(deviceId);
+    return Number(res.deletedCount || 0);
+  }
+  const prev = memoryStore.telemetry.get(deviceId) || [];
+  memoryStore.telemetry.delete(deviceId);
+  return prev.length;
+}
+
+async function loadDeviceConfig(deviceId) {
+  const base = defaultConfig(deviceId);
+  if (mongoConnected) {
+    const doc = await DeviceConfig.findOne({ device_id: deviceId }).lean();
+    if (!doc) return base;
+    return {
+      device_id: deviceId,
+      intervalSec: Number(doc.intervalSec || base.intervalSec),
+      telegramChat: String(doc.telegramChat ?? base.telegramChat),
+      reportEveryHours: Number(doc.reportEveryHours || base.reportEveryHours),
+      thresholds: {
+        ...structuredClone(DEFAULT_THRESHOLDS),
+        ...(doc.thresholds || {})
+      }
+    };
+  }
+  return memoryStore.configs.get(deviceId) || base;
+}
+
+async function saveDeviceConfig(payload) {
+  const deviceId = String(payload?.device_id || "PHAO_01").trim();
+  const current = await loadDeviceConfig(deviceId);
   const next = {
     device_id: deviceId,
-    intervalSec: Number(payload.intervalSec) > 0 ? Number(payload.intervalSec) : 5,
-    telegramChat: String(payload.telegramChat || "").trim(),
-    reportEveryHours: Number(payload.reportEveryHours) > 0 ? Number(payload.reportEveryHours) : 6,
-    thresholds: { ...DEFAULT_THRESHOLDS, ...(payload.thresholds || {}) }
+    intervalSec: Number(payload?.intervalSec || current.intervalSec),
+    telegramChat: payload?.telegramChat !== undefined ? String(payload.telegramChat).trim() : current.telegramChat,
+    reportEveryHours: Number(payload?.reportEveryHours || current.reportEveryHours),
+    thresholds: {
+      ...structuredClone(DEFAULT_THRESHOLDS),
+      ...current.thresholds,
+      ...(payload?.thresholds || {})
+    }
   };
 
   if (mongoConnected) {
@@ -124,202 +184,145 @@ async function saveConfigByDevice(payload) {
       { $set: next },
       { upsert: true, new: true }
     );
+  } else {
+    memoryStore.configs.set(deviceId, next);
   }
-  memoryStore.configs.set(deviceId, next);
   return next;
 }
 
-async function getHistoryByDevice(deviceId, limit = 60) {
-  const safeLimit = Math.max(1, Math.min(500, Number(limit) || 60));
-  if (mongoConnected) {
-    const rows = await Telemetry.find({ device_id: deviceId })
-      .sort({ timestamp: -1 })
-      .limit(safeLimit)
-      .lean();
-    return rows.reverse();
-  }
-  const arr = memoryStore.telemetry.get(deviceId) || [];
-  return arr.slice(-safeLimit);
-}
-
-async function insertTelemetryRecords(deviceId, records) {
-  const cleanDocs = records
-    .map((r) => ({
-      device_id: String(r.device_id || deviceId).trim(),
-      timestamp: r.timestamp ? new Date(r.timestamp) : new Date(),
-      temp_c: Number(r.temp_c),
-      ph: Number(r.ph),
-      tds_ppm: Number(r.tds_ppm),
-      turbidity_ntu: Number(r.turbidity_ntu)
-    }))
-    .filter(
-      (d) =>
-        !Number.isNaN(d.temp_c) &&
-        !Number.isNaN(d.ph) &&
-        !Number.isNaN(d.tds_ppm) &&
-        !Number.isNaN(d.turbidity_ntu)
-    );
-
-  if (!cleanDocs.length) return [];
-
-  if (mongoConnected) {
-    await Telemetry.insertMany(cleanDocs);
-  } else {
-    const prev = memoryStore.telemetry.get(deviceId) || [];
-    memoryStore.telemetry.set(deviceId, [...prev, ...cleanDocs].slice(-500));
-  }
-  return cleanDocs;
-}
-
-// 1. Health check
-app.get("/api/health", (_req, res) => {
+app.get("/api/health", (req, res) => {
   res.json({ ok: true, mongoConnected, time: new Date().toISOString() });
 });
 
-// 2. Lấy dữ liệu cảm biến
 app.get("/api/telemetry", async (req, res) => {
   try {
-    const deviceId = String(req.query.device_id || "PHAO_01").trim();
-    const limit = Number(req.query.limit || 60);
-    const data = await getHistoryByDevice(deviceId, limit);
-    res.json({ ok: true, data });
+    const deviceId = String(req.query?.device_id || "PHAO_01").trim();
+    const limit = Number(req.query?.limit || 200);
+    const data = await getTelemetryRows(deviceId, limit);
+    res.json({ ok: true, device_id: deviceId, count: data.length, data });
   } catch (err) {
-    res.status(500).json({ ok: false, message: err.message });
+    res.status(500).json({ ok: false, message: err.message || "Lỗi đọc dữ liệu cảm biến" });
   }
 });
 
-// 3. Nhận dữ liệu từ ESP32
 app.post("/api/telemetry", async (req, res) => {
   try {
-    if (DEVICE_API_KEY) {
-      const incomingKey = String(req.headers["x-api-key"] || req.body?.api_key || "").trim();
-      if (incomingKey !== DEVICE_API_KEY) {
-        return res.status(401).json({ ok: false, message: "Sai DEVICE_API_KEY" });
-      }
-    }
-
-    const deviceId = String(req.body?.device_id || "PHAO_01").trim();
-    const inserted = await insertTelemetryRecords(deviceId, [req.body]);
-    if (!inserted.length) {
+    const rec = sanitizeReading(req.body, req.body?.device_id || "PHAO_01");
+    if (!rec) {
       return res.status(400).json({ ok: false, message: "Dữ liệu cảm biến không hợp lệ" });
     }
-
-    const latest = inserted[0];
-    const config = await getConfigByDevice(deviceId);
-    const evaluation = evaluateThresholds(latest, config.thresholds);
-
-    if (evaluation.level === "danger" && config.telegramChat) {
-      const alertText = formatAlertTelegram(deviceId, latest, evaluation);
-      sendTelegramMessage(config.telegramChat, alertText).catch((e) =>
-        console.error("[Telegram Alert]", e.message)
-      );
-    }
-
-    res.json({ ok: true, data: latest, evaluation });
+    const insertedCount = await insertTelemetryRows(rec.device_id, [rec]);
+    res.status(201).json({ ok: true, insertedCount, data: rec });
   } catch (err) {
-    res.status(500).json({ ok: false, message: err.message });
+    res.status(500).json({ ok: false, message: err.message || "Lỗi lưu dữ liệu cảm biến" });
   }
 });
 
-// 4. Import hàng loạt (Excel / JSON / XML từ Web)
 app.post("/api/telemetry/bulk", async (req, res) => {
   try {
     const deviceId = String(req.body?.device_id || "PHAO_01").trim();
-    const rows = Array.isArray(req.body?.records)
-      ? req.body.records
-      : Array.isArray(req.body?.data)
-        ? req.body.data
-        : [];
-    const inserted = await insertTelemetryRecords(deviceId, rows);
-    res.json({ ok: true, insertedCount: inserted.length });
+    const records = Array.isArray(req.body?.records) ? req.body.records : [];
+    const insertedCount = await insertTelemetryRows(deviceId, records);
+    res.json({ ok: true, device_id: deviceId, insertedCount });
   } catch (err) {
-    res.status(500).json({ ok: false, message: err.message });
+    res.status(500).json({ ok: false, message: err.message || "Lỗi nhập hàng loạt dữ liệu" });
   }
 });
 
-// 5. Lấy & Lưu cấu hình thiết bị
+app.delete("/api/telemetry", async (req, res) => {
+  try {
+    const deviceId = String(req.query?.device_id || req.body?.device_id || "").trim();
+    if (!deviceId) {
+      return res.status(400).json({ ok: false, message: "Thiếu device_id cần xóa dữ liệu" });
+    }
+    const deletedCount = await clearTelemetryByDevice(deviceId);
+    res.json({ ok: true, device_id: deviceId, deletedCount });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: err.message || "Lỗi xóa dữ liệu" });
+  }
+});
+
 app.get("/api/config", async (req, res) => {
   try {
-    const deviceId = String(req.query.device_id || "PHAO_01").trim();
-    const config = await getConfigByDevice(deviceId);
-    res.json({ ok: true, data: config });
+    const deviceId = String(req.query?.device_id || "PHAO_01").trim();
+    const data = await loadDeviceConfig(deviceId);
+    res.json({ ok: true, data });
   } catch (err) {
-    res.status(500).json({ ok: false, message: err.message });
+    res.status(500).json({ ok: false, message: err.message || "Lỗi tải cấu hình" });
   }
 });
 
 app.post("/api/config", async (req, res) => {
   try {
-    const saved = await saveConfigByDevice(req.body || {});
-    res.json({ ok: true, data: saved });
+    const data = await saveDeviceConfig(req.body || {});
+    res.json({ ok: true, data });
   } catch (err) {
-    res.status(500).json({ ok: false, message: err.message });
+    res.status(500).json({ ok: false, message: err.message || "Lỗi lưu cấu hình" });
   }
 });
 
-// 6. Chẩn đoán Gemini AI
 app.get("/api/ai/diagnose", async (req, res) => {
   try {
-    const deviceId = String(req.query.device_id || "PHAO_01").trim();
-    const [config, history] = await Promise.all([
-      getConfigByDevice(deviceId),
-      getHistoryByDevice(deviceId, 12)
+    const deviceId = String(req.query?.device_id || "PHAO_01").trim();
+    const [rows, cfg] = await Promise.all([
+      getTelemetryRows(deviceId, 60),
+      loadDeviceConfig(deviceId)
     ]);
-    const diagnosis = await diagnoseWithGemini({ deviceId, history, config });
-    res.json({ ok: true, data: diagnosis });
+    const data = await runGeminiDiagnosis({ deviceId, rows, thresholds: cfg.thresholds });
+    res.json({ ok: true, data });
   } catch (err) {
     res.status(500).json({ ok: false, message: err.message || "Lỗi chẩn đoán Gemini AI" });
   }
 });
 
-// 7. Gửi Báo cáo / Cảnh báo / Chẩn đoán lên Telegram
 app.post("/api/telegram/alert", async (req, res) => {
   try {
     const deviceId = String(req.body?.device_id || "PHAO_01").trim();
-    const type = String(req.body?.type || "alert").trim().toLowerCase();
-    const [config, history] = await Promise.all([
-      getConfigByDevice(deviceId),
-      getHistoryByDevice(deviceId, 20)
+    const type = String(req.body?.type || "report").trim();
+    const [rows, cfg] = await Promise.all([
+      getTelemetryRows(deviceId, 30),
+      loadDeviceConfig(deviceId)
     ]);
 
-    const latest = history[history.length - 1] || null;
-    const evaluation = latest
-      ? evaluateThresholds(latest, config.thresholds)
-      : { level: "normal", alerts: [], warnings: [] };
-
-    if (type === "diagnosis") {
-      const diagnosis =
-        req.body?.diagnosis && typeof req.body.diagnosis === "object"
-          ? req.body.diagnosis
-          : await diagnoseWithGemini({ deviceId, history: history.slice(-12), config });
-      const text = formatDiagnosisTelegram(deviceId, diagnosis, latest);
-      const sent = await sendTelegramMessage(config.telegramChat, text);
-      return res.json({ ok: true, sent, diagnosis });
+    let diagnosis = req.body?.diagnosis || null;
+    if (type === "diagnosis" && !diagnosis) {
+      diagnosis = await runGeminiDiagnosis({ deviceId, rows, thresholds: cfg.thresholds });
     }
 
-    if (type === "report") {
-      const text = formatReportTelegram(deviceId, latest, history.length, evaluation);
-      const sent = await sendTelegramMessage(config.telegramChat, text);
-      return res.json({ ok: true, sent });
-    }
+    const latest = rows[rows.length - 1] || null;
+    const text = buildTelegramText({ deviceId, type, latest, thresholds: cfg.thresholds, diagnosis });
+    const sent = await sendTelegramMessage({ chatId: cfg.telegramChat, text });
 
-    if (!latest) {
-      return res.status(400).json({ ok: false, message: "Chưa có dữ liệu cảm biến để gửi cảnh báo" });
-    }
-    const text = formatAlertTelegram(deviceId, latest, evaluation);
-    const sent = await sendTelegramMessage(config.telegramChat, text);
-    return res.json({ ok: true, sent });
+    res.json({ ok: true, sent, diagnosis });
   } catch (err) {
-    return res.status(500).json({ ok: false, message: err.message || "Lỗi gửi Telegram" });
+    res.status(500).json({ ok: false, message: err.message || "Lỗi gửi thông báo Telegram" });
   }
 });
 
-// Trả về JSON 404 chuẩn nếu gọi sai đường dẫn API
-app.use("/api", (req, res) => {
-  res.status(404).json({ ok: false, message: `Không tìm thấy đường dẫn ${req.method} ${req.originalUrl}` });
-});
+function buildTelegramText({ deviceId, type, latest, thresholds, diagnosis }) {
+  const header =
+    type === "alert" ? `🚨 *CẢNH BÁO NGUỒN NƯỚC — ${deviceId}*` :
+    type === "diagnosis" ? `🤖 *CHẨN ĐOÁN GEMINI AI — ${deviceId}*` :
+    `📨 *BÁO CÁO QUAN TRẮC — ${deviceId}*`;
+
+  const sensorLine = latest
+    ? `• Nhiệt độ: *${latest.temp_c}°C* (ngưỡng ${thresholds.temp_c.min}–${thresholds.temp_c.max})\n` +
+      `• Độ pH: *${latest.ph}* (ngưỡng ${thresholds.ph.min}–${thresholds.ph.max})\n` +
+      `• TDS: *${latest.tds_ppm} ppm* (ngưỡng ${thresholds.tds_ppm.min}–${thresholds.tds_ppm.max})\n` +
+      `• Độ đục: *${latest.turbidity_ntu} NTU* (ngưỡng ${thresholds.turbidity_ntu.min}–${thresholds.turbidity_ntu.max})`
+    : "• Chưa có bản ghi cảm biến mới nhất.";
+
+  const diagLine = diagnosis
+    ? `\n\n*Đánh giá:* ${diagnosis.summary || ""}\n*Nhận định:* ${diagnosis.diagnosis || ""}`
+    : "";
+
+  return `${header}\n${sensorLine}${diagLine}`;
+}
 
 await connectMongo();
+
 app.listen(PORT, () => {
-  console.log(`[Server] Phao Nuoc Backend đang chạy tại http://localhost:${PORT}`);
+  console.log(`[Backend] Đang chạy tại cổng ${PORT}`);
 });
+
+export default app;
