@@ -5,31 +5,34 @@ const DEFAULT_CHAT_ID = String(process.env.TELEGRAM_CHAT_ID || "").trim();
 const PREFERRED_MODELS = [
   String(process.env.GEMINI_MODEL || "").trim(),
   "gemini-3.5-flash-lite",
-  "gemini-2.0-flash",
-  "gemini-1.5-flash"
+  "gemini-2.0-flash"
 ].filter((v, idx, arr) => v && arr.indexOf(v) === idx);
 
-function isTransientOrFallbackError(status, bodyText = "") {
+function shouldTryNextModel(status, bodyText = "") {
   const lower = String(bodyText || "").toLowerCase();
   return (
     status === 404 ||
+    status === 408 ||
     status === 429 ||
     status === 500 ||
+    status === 502 ||
     status === 503 ||
+    status === 504 ||
     lower.includes("not_found") ||
     lower.includes("no longer available") ||
     lower.includes("high demand") ||
     lower.includes("overloaded") ||
     lower.includes("unavailable") ||
+    lower.includes("timeout") ||
     lower.includes("quota")
   );
 }
 
-function buildFallbackDiagnosis({ deviceId, rows, thresholds, note = "" }) {
+function buildFallbackDiagnosis({ deviceId, rows, thresholds, reasonShort = "" }) {
   const latest = rows[rows.length - 1] || null;
   if (!latest) {
     return {
-      summary: `Chưa có dữ liệu cảm biến cho ${deviceId}.${note ? ` (${note})` : ""}`,
+      summary: `Chưa có dữ liệu cảm biến cho ${deviceId}.${reasonShort ? ` (${reasonShort})` : ""}`,
       diagnosis: "Không đủ mẫu đo để đánh giá chất lượng nước.",
       risk_level: "normal",
       actions: ["Kiểm tra kết nối ESP32 hoặc nhập dữ liệu cảm biến để phân tích."]
@@ -55,7 +58,7 @@ function buildFallbackDiagnosis({ deviceId, rows, thresholds, note = "" }) {
   return {
     summary:
       `Mẫu gần nhất (${deviceId}): Nhiệt độ ${latest.temp_c}°C, pH ${latest.ph}, TDS ${latest.tds_ppm} ppm, Độ đục ${latest.turbidity_ntu} NTU.` +
-      (note ? ` [${note}]` : ""),
+      (reasonShort ? ` [${reasonShort}]` : ""),
     diagnosis: breaches.length
       ? `Phát hiện thông số vượt ngưỡng: ${breaches.join(", ")}.`
       : "Các chỉ số cảm biến hiện tại nằm trong ngưỡng cho phép.",
@@ -73,37 +76,53 @@ function buildFallbackDiagnosis({ deviceId, rows, thresholds, note = "" }) {
 
 async function callGeminiWithModel(modelName, promptText) {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
-  const res = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: promptText }] }],
-      generationConfig: {
-        temperature: 0.25,
-        responseMimeType: "application/json"
-      }
-    })
-  });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 7500);
 
-  const rawText = await res.text();
-  if (!res.ok) {
-    const err = new Error(rawText || `Gemini HTTP ${res.status}`);
-    err.status = res.status;
-    err.shouldTryNext = isTransientOrFallbackError(res.status, rawText);
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: promptText }] }],
+        generationConfig: {
+          temperature: 0.2,
+          maxOutputTokens: 400,
+          responseMimeType: "application/json"
+        }
+      })
+    });
+
+    const rawText = await res.text();
+    if (!res.ok) {
+      const err = new Error(`HTTP ${res.status}`);
+      err.status = res.status;
+      err.shouldTryNext = shouldTryNextModel(res.status, rawText);
+      throw err;
+    }
+
+    const json = JSON.parse(rawText);
+    const candidateText = json?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+    const cleanedJson = candidateText.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+    const parsed = JSON.parse(cleanedJson);
+
+    return {
+      summary: String(parsed.summary || "").trim(),
+      diagnosis: String(parsed.diagnosis || "").trim(),
+      risk_level: ["normal", "warning", "danger"].includes(parsed.risk_level) ? parsed.risk_level : "normal",
+      actions: Array.isArray(parsed.actions) ? parsed.actions.map((x) => String(x)) : []
+    };
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      const timeoutErr = new Error("Timeout");
+      timeoutErr.shouldTryNext = true;
+      throw timeoutErr;
+    }
     throw err;
+  } finally {
+    clearTimeout(timeout);
   }
-
-  const json = JSON.parse(rawText);
-  const candidateText = json?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-  const cleanedJson = candidateText.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
-  const parsed = JSON.parse(cleanedJson);
-
-  return {
-    summary: String(parsed.summary || "").trim(),
-    diagnosis: String(parsed.diagnosis || "").trim(),
-    risk_level: ["normal", "warning", "danger"].includes(parsed.risk_level) ? parsed.risk_level : "normal",
-    actions: Array.isArray(parsed.actions) ? parsed.actions.map((x) => String(x)) : []
-  };
 }
 
 export async function runGeminiDiagnosis({ deviceId, rows = [], thresholds = {} }) {
@@ -112,11 +131,11 @@ export async function runGeminiDiagnosis({ deviceId, rows = [], thresholds = {} 
       deviceId,
       rows,
       thresholds,
-      note: "Chưa cấu hình GEMINI_API_KEY — đánh giá tự động theo ngưỡng"
+      reasonShort: "Chế độ đánh giá ngưỡng cục bộ"
     });
   }
 
-  const sampleSlice = rows.slice(-20).map((r) => ({
+  const sampleSlice = rows.slice(-12).map((r) => ({
     timestamp: r.timestamp,
     temp_c: r.temp_c,
     ph: r.ph,
@@ -125,20 +144,19 @@ export async function runGeminiDiagnosis({ deviceId, rows = [], thresholds = {} 
   }));
 
   const promptText = [
-    "Bạn là chuyên gia kỹ thuật quan trắc chất lượng nước nuôi trồng thủy sản/môi trường.",
+    "Chuyên gia quan trắc chất lượng nước. Trả về DUY NHẤT JSON:",
+    '{"summary":"...","diagnosis":"...","risk_level":"normal|warning|danger","actions":["..."]}',
     `Thiết bị: ${deviceId}`,
-    `Ngưỡng cấu hình: ${JSON.stringify(thresholds)}`,
-    `Dữ liệu mẫu gần nhất: ${JSON.stringify(sampleSlice)}`,
-    'Hãy trả về duy nhất 1 object JSON hợp lệ theo cấu trúc: {"summary":"...","diagnosis":"...","risk_level":"normal|warning|danger","actions":["..."]}. Viết ngắn gọn, rõ ràng bằng tiếng Việt.'
+    `Ngưỡng: ${JSON.stringify(thresholds)}`,
+    `Mẫu gần nhất: ${JSON.stringify(sampleSlice)}`,
+    "Viết ngắn gọn tiếng Việt."
   ].join("\n");
 
-  let lastErr = null;
   for (const modelName of PREFERRED_MODELS) {
     try {
       return await callGeminiWithModel(modelName, promptText);
     } catch (err) {
-      lastErr = err;
-      if (!err.shouldTryNext) break;
+      if (!err?.shouldTryNext) break;
     }
   }
 
@@ -146,9 +164,7 @@ export async function runGeminiDiagnosis({ deviceId, rows = [], thresholds = {} 
     deviceId,
     rows,
     thresholds,
-    note: lastErr?.shouldTryNext
-      ? "Các model tạm thời không khả dụng — dùng đánh giá dự phòng"
-      : (lastErr?.message || "Lỗi Gemini")
+    reasonShort: "Đánh giá nhanh dự phòng"
   });
 }
 
@@ -161,20 +177,30 @@ export async function sendTelegramMessage({ chatId, text }) {
     return { ok: false, reason: "Thiếu Telegram Chat ID" };
   }
 
-  const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: targetChatId,
-      text,
-      parse_mode: "Markdown"
-    })
-  });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 7000);
 
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || data.ok === false) {
-    return { ok: false, reason: data.description || `Telegram HTTP ${res.status}` };
+  try {
+    const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        chat_id: targetChatId,
+        text,
+        parse_mode: "Markdown"
+      })
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      return { ok: false, reason: data.description || `Telegram HTTP ${res.status}` };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: err?.name === "AbortError" ? "Timeout gửi Telegram" : (err.message || "Lỗi gửi Telegram") };
+  } finally {
+    clearTimeout(timeout);
   }
-  return { ok: true };
 }
