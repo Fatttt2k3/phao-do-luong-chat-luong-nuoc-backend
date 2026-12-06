@@ -215,8 +215,7 @@ export async function sendTelegramMessage({ chatId, text }) {
       signal: controller.signal,
       body: JSON.stringify({
         chat_id: targetChatId,
-        text,
-        parse_mode: "Markdown"
+        text
       })
     });
 
