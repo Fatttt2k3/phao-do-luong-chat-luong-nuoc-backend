@@ -28,6 +28,37 @@ function shouldTryNextModel(status, bodyText = "") {
   );
 }
 
+function summarizeSamplesForPrompt(rows = [], buckets = 6) {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  const size = Math.max(1, Math.ceil(rows.length / buckets));
+  const summary = [];
+
+  for (let i = 0; i < rows.length; i += size) {
+    const chunk = rows.slice(i, i + size);
+    const stat = (key, dec) => {
+      const vals = chunk.map((r) => Number(r[key])).filter((v) => !Number.isNaN(v));
+      const avg = vals.reduce((a, b) => a + b, 0) / Math.max(1, vals.length);
+      return {
+        avg: Number(avg.toFixed(dec)),
+        min: Number(Math.min(...vals).toFixed(dec)),
+        max: Number(Math.max(...vals).toFixed(dec))
+      };
+    };
+
+    summary.push({
+      from: chunk[0].timestamp,
+      to: chunk[chunk.length - 1].timestamp,
+      count: chunk.length,
+      temp_c: stat("temp_c", 1),
+      ph: stat("ph", 2),
+      tds_ppm: stat("tds_ppm", 0),
+      turbidity_ntu: stat("turbidity_ntu", 1)
+    });
+  }
+
+  return summary;
+}
+
 function buildFallbackDiagnosis({ deviceId, rows, thresholds, reasonShort = "" }) {
   const latest = rows[rows.length - 1] || null;
   if (!latest) {
@@ -57,7 +88,7 @@ function buildFallbackDiagnosis({ deviceId, rows, thresholds, reasonShort = "" }
 
   return {
     summary:
-      `Mẫu gần nhất (${deviceId}): Nhiệt độ ${latest.temp_c}°C, pH ${latest.ph}, TDS ${latest.tds_ppm} ppm, Độ đục ${latest.turbidity_ntu} NTU.` +
+      `Tổng hợp ${rows.length} mẫu (${deviceId}), mới nhất: Nhiệt độ ${latest.temp_c}°C, pH ${latest.ph}, TDS ${latest.tds_ppm} ppm, Độ đục ${latest.turbidity_ntu} NTU.` +
       (reasonShort ? ` [${reasonShort}]` : ""),
     diagnosis: breaches.length
       ? `Phát hiện thông số vượt ngưỡng: ${breaches.join(", ")}.`
@@ -88,7 +119,7 @@ async function callGeminiWithModel(modelName, promptText) {
         contents: [{ parts: [{ text: promptText }] }],
         generationConfig: {
           temperature: 0.2,
-          maxOutputTokens: 400,
+          maxOutputTokens: 450,
           responseMimeType: "application/json"
         }
       })
@@ -135,20 +166,16 @@ export async function runGeminiDiagnosis({ deviceId, rows = [], thresholds = {} 
     });
   }
 
-  const sampleSlice = rows.slice(-12).map((r) => ({
-    timestamp: r.timestamp,
-    temp_c: r.temp_c,
-    ph: r.ph,
-    tds_ppm: r.tds_ppm,
-    turbidity_ntu: r.turbidity_ntu
-  }));
+  const bucketedSummary = summarizeSamplesForPrompt(rows, 6);
+  const latest = rows[rows.length - 1] || null;
 
   const promptText = [
     "Chuyên gia quan trắc chất lượng nước. Trả về DUY NHẤT JSON:",
     '{"summary":"...","diagnosis":"...","risk_level":"normal|warning|danger","actions":["..."]}',
-    `Thiết bị: ${deviceId}`,
+    `Thiết bị: ${deviceId} | Tổng mẫu phân tích: ${rows.length}`,
     `Ngưỡng: ${JSON.stringify(thresholds)}`,
-    `Mẫu gần nhất: ${JSON.stringify(sampleSlice)}`,
+    `Mẫu mới nhất: ${JSON.stringify(latest)}`,
+    `Tóm tắt 6 chặng (avg/min/max): ${JSON.stringify(bucketedSummary)}`,
     "Viết ngắn gọn tiếng Việt."
   ].join("\n");
 
