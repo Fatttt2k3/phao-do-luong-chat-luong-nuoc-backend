@@ -190,6 +190,34 @@ async function saveDeviceConfig(payload) {
   return next;
 }
 
+function cleanTeleText(v) {
+  return String(v ?? "").replace(/[*_`[\]]/g, "").trim();
+}
+
+function buildTelegramText({ deviceId, type, latest, thresholds, diagnosis }) {
+  const header =
+    type === "alert" ? `🚨 CẢNH BÁO NGUỒN NƯỚC — ${cleanTeleText(deviceId)}` :
+    type === "diagnosis" ? `🤖 CHẨN ĐOÁN GEMINI AI — ${cleanTeleText(deviceId)}` :
+    `📨 BÁO CÁO QUAN TRẮC — ${cleanTeleText(deviceId)}`;
+
+  const sensorLine = latest
+    ? `• Nhiệt độ: ${latest.temp_c}°C (ngưỡng ${thresholds.temp_c.min}–${thresholds.temp_c.max})\n` +
+      `• Độ pH: ${latest.ph} (ngưỡng ${thresholds.ph.min}–${thresholds.ph.max})\n` +
+      `• TDS: ${latest.tds_ppm} ppm (ngưỡng ${thresholds.tds_ppm.min}–${thresholds.tds_ppm.max})\n` +
+      `• Độ đục: ${latest.turbidity_ntu} NTU (ngưỡng ${thresholds.turbidity_ntu.min}–${thresholds.turbidity_ntu.max})`
+    : "• Chưa có bản ghi cảm biến mới nhất.";
+
+  const actionsList = Array.isArray(diagnosis?.actions) && diagnosis.actions.length
+    ? `\nKhuyến nghị:\n${diagnosis.actions.map((a) => `- ${cleanTeleText(a)}`).join("\n")}`
+    : "";
+
+  const diagLine = diagnosis
+    ? `\n\nĐánh giá: ${cleanTeleText(diagnosis.summary || "")}\nNhận định: ${cleanTeleText(diagnosis.diagnosis || "")}${actionsList}`
+    : "";
+
+  return `${header}\n${sensorLine}${diagLine}`;
+}
+
 app.get("/api/health", (req, res) => {
   res.json({ ok: true, mongoConnected, time: new Date().toISOString() });
 });
@@ -280,7 +308,7 @@ app.post("/api/telegram/alert", async (req, res) => {
     const deviceId = String(req.body?.device_id || "PHAO_01").trim();
     const type = String(req.body?.type || "report").trim();
     const [rows, cfg] = await Promise.all([
-      getTelemetryRows(deviceId, 30),
+      getTelemetryRows(deviceId, 120),
       loadDeviceConfig(deviceId)
     ]);
 
@@ -299,30 +327,12 @@ app.post("/api/telegram/alert", async (req, res) => {
   }
 });
 
-function buildTelegramText({ deviceId, type, latest, thresholds, diagnosis }) {
-  const header =
-    type === "alert" ? `🚨 *CẢNH BÁO NGUỒN NƯỚC — ${deviceId}*` :
-    type === "diagnosis" ? `🤖 *CHẨN ĐOÁN GEMINI AI — ${deviceId}*` :
-    `📨 *BÁO CÁO QUAN TRẮC — ${deviceId}*`;
-
-  const sensorLine = latest
-    ? `• Nhiệt độ: *${latest.temp_c}°C* (ngưỡng ${thresholds.temp_c.min}–${thresholds.temp_c.max})\n` +
-      `• Độ pH: *${latest.ph}* (ngưỡng ${thresholds.ph.min}–${thresholds.ph.max})\n` +
-      `• TDS: *${latest.tds_ppm} ppm* (ngưỡng ${thresholds.tds_ppm.min}–${thresholds.tds_ppm.max})\n` +
-      `• Độ đục: *${latest.turbidity_ntu} NTU* (ngưỡng ${thresholds.turbidity_ntu.min}–${thresholds.turbidity_ntu.max})`
-    : "• Chưa có bản ghi cảm biến mới nhất.";
-
-  const diagLine = diagnosis
-    ? `\n\n*Đánh giá:* ${diagnosis.summary || ""}\n*Nhận định:* ${diagnosis.diagnosis || ""}`
-    : "";
-
-  return `${header}\n${sensorLine}${diagLine}`;
-}
-
 await connectMongo();
 
-app.listen(PORT, () => {
-  console.log(`[Backend] Đang chạy tại cổng ${PORT}`);
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    console.log(`[Backend] Đang chạy tại cổng ${PORT}`);
+  });
+}
 
 export default app;
