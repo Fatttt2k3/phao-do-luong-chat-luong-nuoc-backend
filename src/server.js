@@ -12,6 +12,9 @@ app.use(express.json({ limit: "2mb" }));
 const PORT = Number(process.env.PORT || 3000);
 const MONGODB_URI = process.env.MONGODB_URI || "";
 const JWT_SECRET = process.env.JWT_SECRET || "dev-secret-change-in-production";
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "";
+const TELEGRAM_DEFAULT_CHAT_ID = process.env.TELEGRAM_DEFAULT_CHAT_ID || "";
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
 
 // =========================================================================
 // 1. KẾT NỐI MONGODB ATLAS (tái sử dụng connection cho Vercel Serverless)
@@ -300,13 +303,11 @@ app.post("/api/devices", authRequired, requireRole("admin"), async (req, res) =>
     { upsert: true, new: true }
   ).lean();
 
-  // Tự tạo bản ghi SIM mặc định nếu chưa có
   await SimPlan.updateOne({ device_id: id }, { $setOnInsert: { device_id: id } }, { upsert: true });
 
   res.status(201).json({ ok: true, data: device });
 });
 
-// Tổng quan đa ao kèm mẫu đo mới nhất + dung lượng SIM
 app.get("/api/devices/overview", authRequired, async (req, res) => {
   const query = req.user.role === "admin"
     ? {}
@@ -334,7 +335,6 @@ app.get("/api/devices/overview", authRequired, async (req, res) => {
   res.json({ ok: true, data: overview });
 });
 
-// Tương thích endpoint cũ /api/config
 app.get("/api/config", async (req, res) => {
   const deviceId = String(req.query.device_id || "PHAO_01").toUpperCase().trim();
   const device = await Device.findOne({ device_id: deviceId }).lean();
@@ -362,7 +362,7 @@ app.put("/api/config", async (req, res) => {
 });
 
 // =========================================================================
-// 8. TELEMETRY (tự cập nhật lastSeenAt & cộng dồn dung lượng SIM 4G)
+// 8. TELEMETRY
 // =========================================================================
 app.get("/api/telemetry", async (req, res) => {
   const deviceId = String(req.query.device_id || "PHAO_01").toUpperCase().trim();
@@ -391,16 +391,14 @@ app.post("/api/telemetry", async (req, res) => {
     net_bytes_rx: Number(net_bytes_rx || 0),
   });
 
-  // Cập nhật lastSeenAt cho thiết bị
   await Device.updateOne(
     { device_id: id },
     { $set: { lastSeenAt: new Date() }, $setOnInsert: { pondName: id } },
     { upsert: true }
   );
 
-  // Cộng dồn lưu lượng SIM 4G (từ modem gửi lên hoặc ước lượng payload)
   const measuredBytes = Number(net_bytes_tx || 0) + Number(net_bytes_rx || 0);
-  const deltaMb = measuredBytes > 0 ? measuredBytes / (1024 * 1024) : 0.004; // ~4KB ước lượng HTTP+TLS
+  const deltaMb = measuredBytes > 0 ? measuredBytes / (1024 * 1024) : 0.004;
   const sim = await SimPlan.findOneAndUpdate(
     { device_id: id },
     { $inc: { usedMb: deltaMb }, $set: { lastSyncedAt: new Date() }, $setOnInsert: { device_id: id } },
@@ -509,7 +507,161 @@ app.post("/api/sim/reset", async (req, res) => {
 });
 
 // =========================================================================
-// 10. KHỞI CHẠY (Local & Vercel Serverless)
+// 10. CHẨN ĐOÁN AI & CẢNH BÁO TELEGRAM
+// =========================================================================
+function buildRuleDiagnosis(dev, rows) {
+  const latest = rows[0] || null;
+  const thresholds = dev?.thresholds || {
+    temp_c: { min: 25, max: 32 },
+    ph: { min: 6.5, max: 8.5 },
+    tds_ppm: { min: 100, max: 1000 },
+    turbidity_ntu: { min: 0, max: 50 },
+  };
+
+  if (!latest) {
+    return {
+      risk_level: "normal",
+      summary: `Chưa có dữ liệu cảm biến cho ${dev?.pondName || "thiết bị"}.`,
+      diagnosis: "Cần chờ ESP32 gửi mẫu đo hoặc nhập dữ liệu lịch sử.",
+      actions: ["Kiểm tra kết nối USB 4G và nguồn phao."],
+    };
+  }
+
+  const breaches = [];
+  const actions = [];
+  const checks = [
+    ["temp_c", "Nhiệt độ", "°C"],
+    ["ph", "Độ pH", "pH"],
+    ["tds_ppm", "TDS", "ppm"],
+    ["turbidity_ntu", "Độ đục", "NTU"],
+  ];
+
+  for (const [key, label, unit] of checks) {
+    const val = Number(latest[key]);
+    const th = thresholds[key];
+    if (th && (val < th.min || val > th.max)) {
+      breaches.push(`${label} (${val} ${unit}, chuẩn ${th.min}–${th.max})`);
+      actions.push(`Kiểm tra đầu dò và xử lý ${label} đang ngoài ngưỡng ${th.min}–${th.max} ${unit}.`);
+    }
+  }
+
+  return {
+    risk_level: breaches.length > 0 ? "danger" : "normal",
+    summary: `Mẫu mới nhất: ${latest.temp_c}°C, pH ${latest.ph}, TDS ${latest.tds_ppm} ppm, Độ đục ${latest.turbidity_ntu} NTU.`,
+    diagnosis: breaches.length
+      ? `Phát hiện vượt ngưỡng tại: ${breaches.join("; ")}.`
+      : "Tất cả thông số nằm trong ngưỡng an toàn.",
+    actions: actions.length ? actions : ["Duy trì sục khí và theo dõi chu kỳ đo hiện tại."],
+  };
+}
+
+app.get("/api/ai/diagnose", async (req, res) => {
+  const deviceId = String(req.query.device_id || "PHAO_01").toUpperCase().trim();
+  const [dev, rows] = await Promise.all([
+    Device.findOne({ device_id: deviceId }).lean(),
+    Telemetry.find({ device_id: deviceId }).sort({ timestamp: -1 }).limit(15).lean(),
+  ]);
+
+  const fallback = buildRuleDiagnosis(dev, rows);
+  if (!GEMINI_API_KEY || !rows.length) {
+    return res.json({ ok: true, data: fallback });
+  }
+
+  try {
+    const prompt = [
+      `Bạn là chuyên gia quan trắc chất lượng nước ao nuôi tôm. Phân tích thiết bị ${deviceId} (${dev?.pondName || deviceId}).`,
+      `Ngưỡng: ${JSON.stringify(dev?.thresholds || {})}`,
+      `15 mẫu gần nhất (mới nhất trước): ${JSON.stringify(rows)}`,
+      `Trả về JSON thuần (không markdown): {"risk_level":"normal|warning|danger","summary":"...","diagnosis":"...","actions":["..."]}`,
+    ].join("\n");
+
+    const gRes = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: { responseMimeType: "application/json" },
+        }),
+      }
+    );
+    const gJson = await gRes.json();
+    const rawTxt = gJson?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+    const parsed = JSON.parse(rawTxt);
+    return res.json({
+      ok: true,
+      data: {
+        risk_level: ["normal", "warning", "danger"].includes(parsed.risk_level) ? parsed.risk_level : fallback.risk_level,
+        summary: parsed.summary || fallback.summary,
+        diagnosis: parsed.diagnosis || fallback.diagnosis,
+        actions: Array.isArray(parsed.actions) ? parsed.actions : fallback.actions,
+      },
+    });
+  } catch {
+    return res.json({ ok: true, data: fallback });
+  }
+});
+
+app.post("/api/telegram/alert", async (req, res) => {
+  try {
+    const { device_id, type = "report", diagnosis } = req.body || {};
+    const id = String(device_id || "PHAO_01").toUpperCase().trim();
+
+    const [dev, rows, sim] = await Promise.all([
+      Device.findOne({ device_id: id }).lean(),
+      Telemetry.find({ device_id: id }).sort({ timestamp: -1 }).limit(15).lean(),
+      SimPlan.findOne({ device_id: id }).lean(),
+    ]);
+
+    const latest = rows[0] || null;
+    const diagData = diagnosis || (type === "diagnosis" ? buildRuleDiagnosis(dev, rows) : null);
+    const chatId = (dev?.telegramChat || TELEGRAM_DEFAULT_CHAT_ID || "").trim();
+
+    const header =
+      type === "alert"
+        ? `🚨 CẢNH BÁO AO NUÔI — ${dev?.pondName || id} (${id})`
+        : type === "diagnosis"
+          ? `🤖 CHẨN ĐOÁN AI — ${dev?.pondName || id} (${id})`
+          : `📨 BÁO CÁO QUAN TRẮC — ${dev?.pondName || id} (${id})`;
+
+    const lines = [
+      header,
+      latest
+        ? `🌡 ${latest.temp_c}°C | 🧪 pH ${latest.ph} | 💧 TDS ${latest.tds_ppm} ppm | 🌫 Đục ${latest.turbidity_ntu} NTU`
+        : "Chưa có mẫu đo mới nhất.",
+      sim ? `📶 SIM 4G (${sim.planName}): ${Number(sim.usedMb || 0).toFixed(1)}/${sim.quotaMb} MB` : null,
+      diagData?.summary ? `📋 ${diagData.summary}` : null,
+      diagData?.diagnosis ? `🩺 ${diagData.diagnosis}` : null,
+    ].filter(Boolean);
+
+    if (!TELEGRAM_BOT_TOKEN || !chatId) {
+      return res.status(200).json({
+        ok: true,
+        sent: { ok: false, reason: "Thiếu TELEGRAM_BOT_TOKEN hoặc telegramChat" },
+        diagnosis: diagData,
+      });
+    }
+
+    const tgRes = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, text: lines.join("\n") }),
+    });
+    const tgJson = await tgRes.json().catch(() => ({}));
+
+    return res.status(200).json({
+      ok: true,
+      sent: { ok: Boolean(tgRes.ok && tgJson.ok), reason: tgJson.description || null },
+      diagnosis: diagData,
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, message: err.message });
+  }
+});
+
+// =========================================================================
+// 11. KHỞI CHẠY (Local & Vercel Serverless)
 // =========================================================================
 if (require.main === module) {
   app.listen(PORT, () => {
