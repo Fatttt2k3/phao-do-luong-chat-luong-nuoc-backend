@@ -188,7 +188,7 @@ app.get("/api/health", (_req, res) => {
 });
 
 // =========================================================================
-// 5. AUTH: ĐĂNG NHẬP (KHÔNG 2FA, CÓ KHÓA TẠM 10 PHÚT KHI SAI 5 LẦN)
+// 5. AUTH: ĐĂNG NHẬP (KHÔNG 2FA, KHÔNG KHÓA ADMIN)
 // =========================================================================
 app.post("/api/auth/login", async (req, res) => {
   const { username, password } = req.body || {};
@@ -200,7 +200,10 @@ app.post("/api/auth/login", async (req, res) => {
     return res.status(401).json({ ok: false, message: "Sai tài khoản hoặc tài khoản đã bị khóa." });
   }
 
-  if (user.lockUntil && new Date(user.lockUntil).getTime() > Date.now()) {
+  const isAdmin = user.role === "admin";
+
+  // Chỉ kiểm tra khóa tạm đối với tài khoản không phải admin
+  if (!isAdmin && user.lockUntil && new Date(user.lockUntil).getTime() > Date.now()) {
     const minsLeft = Math.ceil((new Date(user.lockUntil).getTime() - Date.now()) / 60000);
     return res.status(423).json({
       ok: false,
@@ -210,6 +213,11 @@ app.post("/api/auth/login", async (req, res) => {
 
   const match = await bcrypt.compare(String(password), user.passwordHash);
   if (!match) {
+    // Admin không bị đếm sai và không bị khóa tạm
+    if (isAdmin) {
+      return res.status(401).json({ ok: false, message: "Sai mật khẩu." });
+    }
+
     user.failedLoginAttempts = Number(user.failedLoginAttempts || 0) + 1;
     if (user.failedLoginAttempts >= MAX_FAILED_LOGINS) {
       user.lockUntil = new Date(Date.now() + LOCK_MINUTES * 60 * 1000);
@@ -300,7 +308,6 @@ app.patch("/api/users/:id", authRequired, requireRole("admin"), async (req, res)
   const target = await User.findById(req.params.id);
   if (!target) return res.status(404).json({ ok: false, message: "Không tìm thấy người dùng." });
 
-  // Chặn hạ quyền / khóa admin cuối cùng
   if (target.role === "admin" && ((role && role !== "admin") || isActive === false)) {
     const adminCount = await User.countDocuments({ role: "admin", isActive: true });
     if (adminCount <= 1) {
