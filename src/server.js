@@ -202,7 +202,6 @@ app.post("/api/auth/login", async (req, res) => {
 
   const isAdmin = user.role === "admin";
 
-  // Chỉ kiểm tra khóa tạm đối với tài khoản không phải admin
   if (!isAdmin && user.lockUntil && new Date(user.lockUntil).getTime() > Date.now()) {
     const minsLeft = Math.ceil((new Date(user.lockUntil).getTime() - Date.now()) / 60000);
     return res.status(423).json({
@@ -213,7 +212,6 @@ app.post("/api/auth/login", async (req, res) => {
 
   const match = await bcrypt.compare(String(password), user.passwordHash);
   if (!match) {
-    // Admin không bị đếm sai và không bị khóa tạm
     if (isAdmin) {
       return res.status(401).json({ ok: false, message: "Sai mật khẩu." });
     }
