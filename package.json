@@ -1,11 +1,9 @@
 {
   "name": "phao-quan-trac-nuoc-backend",
-  "version": "2.0.0",
-  "description": "Backend API đa thiết bị, phân quyền tài khoản và quản lý SIM 4G cho hệ thống phao quan trắc chất lượng nước",
+  "version": "2.2.0",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js",
-    "dev": "node --watch server.js"
+    "start": "node server.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
