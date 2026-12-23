@@ -16,6 +16,9 @@ const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "";
 const TELEGRAM_DEFAULT_CHAT_ID = process.env.TELEGRAM_DEFAULT_CHAT_ID || "";
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
 
+const MAX_FAILED_LOGINS = 5;
+const LOCK_MINUTES = 10;
+
 // =========================================================================
 // 1. KẾT NỐI MONGODB ATLAS (tái sử dụng connection cho Vercel Serverless)
 // =========================================================================
@@ -42,6 +45,8 @@ const userSchema = new mongoose.Schema(
     role: { type: String, enum: ["admin", "operator", "viewer"], default: "viewer" },
     assignedDevices: { type: [String], default: [] },
     isActive: { type: Boolean, default: true },
+    failedLoginAttempts: { type: Number, default: 0 },
+    lockUntil: { type: Date, default: null },
   },
   { timestamps: true }
 );
@@ -59,6 +64,7 @@ const deviceSchema = new mongoose.Schema(
     intervalSec: { type: Number, default: 5, min: 5, max: 3600 },
     telegramChat: { type: String, default: "" },
     reportEveryHours: { type: Number, default: 6, min: 1, max: 24 },
+    isLocked: { type: Boolean, default: false },
     thresholds: {
       temp_c: { type: thresholdItemSchema, default: () => ({ min: 25, max: 32 }) },
       ph: { type: thresholdItemSchema, default: () => ({ min: 6.5, max: 8.5 }) },
@@ -165,7 +171,6 @@ function canAccessDevice(user, deviceId) {
   return Array.isArray(user.assignedDevices) && user.assignedDevices.map((d) => d.toUpperCase()).includes(target);
 }
 
-// Middleware kết nối DB cho mọi request API
 app.use("/api", async (_req, res, next) => {
   try {
     await connectDB();
@@ -183,7 +188,7 @@ app.get("/api/health", (_req, res) => {
 });
 
 // =========================================================================
-// 5. AUTH: ĐĂNG NHẬP / THÔNG TIN USER
+// 5. AUTH: ĐĂNG NHẬP (KHÔNG 2FA, CÓ KHÓA TẠM 10 PHÚT KHI SAI 5 LẦN)
 // =========================================================================
 app.post("/api/auth/login", async (req, res) => {
   const { username, password } = req.body || {};
@@ -194,10 +199,39 @@ app.post("/api/auth/login", async (req, res) => {
   if (!user) {
     return res.status(401).json({ ok: false, message: "Sai tài khoản hoặc tài khoản đã bị khóa." });
   }
+
+  if (user.lockUntil && new Date(user.lockUntil).getTime() > Date.now()) {
+    const minsLeft = Math.ceil((new Date(user.lockUntil).getTime() - Date.now()) / 60000);
+    return res.status(423).json({
+      ok: false,
+      message: `Tài khoản tạm khóa do nhập sai nhiều lần. Vui lòng thử lại sau ${minsLeft} phút.`,
+    });
+  }
+
   const match = await bcrypt.compare(String(password), user.passwordHash);
   if (!match) {
-    return res.status(401).json({ ok: false, message: "Sai mật khẩu." });
+    user.failedLoginAttempts = Number(user.failedLoginAttempts || 0) + 1;
+    if (user.failedLoginAttempts >= MAX_FAILED_LOGINS) {
+      user.lockUntil = new Date(Date.now() + LOCK_MINUTES * 60 * 1000);
+      await user.save();
+      return res.status(423).json({
+        ok: false,
+        message: `Nhập sai ${MAX_FAILED_LOGINS} lần liên tiếp. Tài khoản bị khóa tạm ${LOCK_MINUTES} phút.`,
+      });
+    }
+    await user.save();
+    return res.status(401).json({
+      ok: false,
+      message: `Sai mật khẩu (${user.failedLoginAttempts}/${MAX_FAILED_LOGINS}).`,
+    });
   }
+
+  if (user.failedLoginAttempts > 0 || user.lockUntil) {
+    user.failedLoginAttempts = 0;
+    user.lockUntil = null;
+    await user.save();
+  }
+
   const token = signToken(user);
   return res.json({
     ok: true,
@@ -220,7 +254,7 @@ app.get("/api/auth/me", authRequired, async (req, res) => {
 });
 
 // =========================================================================
-// 6. QUẢN TRỊ NGƯỜI DÙNG (Chỉ Admin)
+// 6. QUẢN TRỊ NGƯỜI DÙNG (CRUD ĐẦY ĐỦ - Chỉ Admin)
 // =========================================================================
 app.get("/api/users", authRequired, requireRole("admin"), async (_req, res) => {
   const users = await User.find().select("-passwordHash").sort({ createdAt: -1 }).lean();
@@ -244,36 +278,76 @@ app.post("/api/users", authRequired, requireRole("admin"), async (req, res) => {
     email: String(email || "").trim(),
     passwordHash,
     role: ["admin", "operator", "viewer"].includes(role) ? role : "viewer",
-    assignedDevices: Array.isArray(assignedDevices) ? assignedDevices.map((d) => String(d).toUpperCase().trim()) : [],
+    assignedDevices: Array.isArray(assignedDevices) ? assignedDevices.map((d) => String(d).toUpperCase().trim()).filter(Boolean) : [],
   });
   return res.status(201).json({
     ok: true,
     data: {
       id: created._id,
+      _id: created._id,
       username: created.username,
       fullName: created.fullName,
+      email: created.email,
       role: created.role,
       assignedDevices: created.assignedDevices,
+      isActive: created.isActive,
     },
   });
 });
 
 app.patch("/api/users/:id", authRequired, requireRole("admin"), async (req, res) => {
-  const { fullName, role, assignedDevices, isActive, password } = req.body || {};
-  const update = {};
-  if (typeof fullName === "string") update.fullName = fullName.trim();
-  if (["admin", "operator", "viewer"].includes(role)) update.role = role;
-  if (Array.isArray(assignedDevices)) update.assignedDevices = assignedDevices.map((d) => String(d).toUpperCase().trim());
-  if (typeof isActive === "boolean") update.isActive = isActive;
-  if (password && String(password).length >= 6) update.passwordHash = await bcrypt.hash(String(password), 10);
+  const { fullName, email, role, assignedDevices, isActive, password, unlock } = req.body || {};
+  const target = await User.findById(req.params.id);
+  if (!target) return res.status(404).json({ ok: false, message: "Không tìm thấy người dùng." });
 
-  const updated = await User.findByIdAndUpdate(req.params.id, update, { new: true }).select("-passwordHash").lean();
-  if (!updated) return res.status(404).json({ ok: false, message: "Không tìm thấy người dùng." });
-  return res.json({ ok: true, data: updated });
+  // Chặn hạ quyền / khóa admin cuối cùng
+  if (target.role === "admin" && ((role && role !== "admin") || isActive === false)) {
+    const adminCount = await User.countDocuments({ role: "admin", isActive: true });
+    if (adminCount <= 1) {
+      return res.status(400).json({ ok: false, message: "Không thể hạ quyền hoặc khóa tài khoản Admin cuối cùng." });
+    }
+  }
+
+  if (typeof fullName === "string" && fullName.trim()) target.fullName = fullName.trim();
+  if (typeof email === "string") target.email = email.trim();
+  if (["admin", "operator", "viewer"].includes(role)) target.role = role;
+  if (Array.isArray(assignedDevices)) {
+    target.assignedDevices = assignedDevices.map((d) => String(d).toUpperCase().trim()).filter(Boolean);
+  }
+  if (typeof isActive === "boolean") target.isActive = isActive;
+  if (password && String(password).length >= 6) target.passwordHash = await bcrypt.hash(String(password), 10);
+  if (unlock) {
+    target.failedLoginAttempts = 0;
+    target.lockUntil = null;
+  }
+
+  await target.save();
+  const safe = target.toObject();
+  delete safe.passwordHash;
+  return res.json({ ok: true, data: safe });
+});
+
+app.delete("/api/users/:id", authRequired, requireRole("admin"), async (req, res) => {
+  const targetId = String(req.params.id || "");
+  if (targetId === String(req.user.sub)) {
+    return res.status(400).json({ ok: false, message: "Không thể tự xóa chính tài khoản đang đăng nhập." });
+  }
+  const target = await User.findById(targetId);
+  if (!target) return res.status(404).json({ ok: false, message: "Không tìm thấy người dùng." });
+
+  if (target.role === "admin") {
+    const adminCount = await User.countDocuments({ role: "admin", isActive: true });
+    if (adminCount <= 1) {
+      return res.status(400).json({ ok: false, message: "Không thể xóa tài khoản Admin cuối cùng." });
+    }
+  }
+
+  await User.deleteOne({ _id: target._id });
+  return res.json({ ok: true, deletedId: targetId });
 });
 
 // =========================================================================
-// 7. ĐA THIẾT BỊ / ĐA AO & CẤU HÌNH
+// 7. ĐA THIẾT BỊ / ĐA AO (CRUD ĐẦY ĐỦ) & CẤU HÌNH
 // =========================================================================
 app.get("/api/devices", authRequired, async (req, res) => {
   const query = req.user.role === "admin"
@@ -284,7 +358,7 @@ app.get("/api/devices", authRequired, async (req, res) => {
 });
 
 app.post("/api/devices", authRequired, requireRole("admin"), async (req, res) => {
-  const { device_id, pondName, areaCode, intervalSec, thresholds } = req.body || {};
+  const { device_id, pondName, areaCode, intervalSec, telegramChat, reportEveryHours, isLocked, thresholds } = req.body || {};
   if (!device_id || !pondName) {
     return res.status(400).json({ ok: false, message: "Thiếu device_id hoặc pondName." });
   }
@@ -297,6 +371,9 @@ app.post("/api/devices", authRequired, requireRole("admin"), async (req, res) =>
         pondName: String(pondName).trim(),
         areaCode: String(areaCode || "KHU_A").trim(),
         intervalSec: Number(intervalSec || 5),
+        ...(typeof telegramChat === "string" ? { telegramChat: telegramChat.trim() } : {}),
+        ...(typeof reportEveryHours === "number" ? { reportEveryHours } : {}),
+        ...(typeof isLocked === "boolean" ? { isLocked } : {}),
         ...(thresholds ? { thresholds } : {}),
       },
     },
@@ -306,6 +383,51 @@ app.post("/api/devices", authRequired, requireRole("admin"), async (req, res) =>
   await SimPlan.updateOne({ device_id: id }, { $setOnInsert: { device_id: id } }, { upsert: true });
 
   res.status(201).json({ ok: true, data: device });
+});
+
+app.patch("/api/devices/:device_id", authRequired, requireRole("admin"), async (req, res) => {
+  const id = String(req.params.device_id || "").toUpperCase().trim();
+  const { pondName, areaCode, intervalSec, telegramChat, reportEveryHours, isLocked, thresholds } = req.body || {};
+  const update = {};
+  if (typeof pondName === "string" && pondName.trim()) update.pondName = pondName.trim();
+  if (typeof areaCode === "string" && areaCode.trim()) update.areaCode = areaCode.trim();
+  if (typeof intervalSec === "number" && intervalSec >= 5) update.intervalSec = intervalSec;
+  if (typeof telegramChat === "string") update.telegramChat = telegramChat.trim();
+  if (typeof reportEveryHours === "number") update.reportEveryHours = reportEveryHours;
+  if (typeof isLocked === "boolean") update.isLocked = isLocked;
+  if (thresholds && typeof thresholds === "object") update.thresholds = thresholds;
+
+  const updated = await Device.findOneAndUpdate({ device_id: id }, { $set: update }, { new: true }).lean();
+  if (!updated) return res.status(404).json({ ok: false, message: "Không tìm thấy phao/thiết bị." });
+  return res.json({ ok: true, data: updated });
+});
+
+app.delete("/api/devices/:device_id", authRequired, requireRole("admin"), async (req, res) => {
+  const id = String(req.params.device_id || "").toUpperCase().trim();
+  const purge = String(req.query.purge || "true").toLowerCase() !== "false";
+
+  const dev = await Device.findOne({ device_id: id });
+  if (!dev) return res.status(404).json({ ok: false, message: "Không tìm thấy phao/thiết bị." });
+  if (dev.isLocked) {
+    return res.status(400).json({ ok: false, message: `Phao ${id} đang bật khóa bảo vệ (isLocked). Hãy mở khóa trước khi xóa.` });
+  }
+
+  await Device.deleteOne({ device_id: id });
+  await User.updateMany({ assignedDevices: id }, { $pull: { assignedDevices: id } });
+
+  let deletedTelemetry = 0;
+  let deletedSim = 0;
+  if (purge) {
+    const [tRes, sRes] = await Promise.all([
+      Telemetry.deleteMany({ device_id: id }),
+      SimPlan.deleteOne({ device_id: id }),
+      SimUsageLog.deleteMany({ device_id: id }),
+    ]);
+    deletedTelemetry = tRes.deletedCount || 0;
+    deletedSim = sRes.deletedCount || 0;
+  }
+
+  return res.json({ ok: true, deletedDeviceId: id, purged: purge, deletedTelemetry, deletedSim });
 });
 
 app.get("/api/devices/overview", authRequired, async (req, res) => {
@@ -323,12 +445,7 @@ app.get("/api/devices/overview", authRequired, async (req, res) => {
       const isOnline = dev.lastSeenAt
         ? Date.now() - new Date(dev.lastSeenAt).getTime() <= Math.max(60, dev.intervalSec * 6) * 1000
         : false;
-      return {
-        ...dev,
-        status: isOnline ? "online" : "offline",
-        latest,
-        sim: sim || null,
-      };
+      return { ...dev, status: isOnline ? "online" : "offline", latest, sim: sim || null };
     })
   );
 
@@ -367,10 +484,7 @@ app.put("/api/config", async (req, res) => {
 app.get("/api/telemetry", async (req, res) => {
   const deviceId = String(req.query.device_id || "PHAO_01").toUpperCase().trim();
   const limit = Math.min(1000, Math.max(1, Number(req.query.limit || 200)));
-  const rows = await Telemetry.find({ device_id: deviceId })
-    .sort({ timestamp: -1 })
-    .limit(limit)
-    .lean();
+  const rows = await Telemetry.find({ device_id: deviceId }).sort({ timestamp: -1 }).limit(limit).lean();
   res.json({ ok: true, data: rows.reverse() });
 });
 
