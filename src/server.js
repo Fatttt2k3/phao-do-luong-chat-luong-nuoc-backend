@@ -24,6 +24,8 @@ const ALERT_COOLDOWN_MS = 20 * 60 * 1000;
 // 1. KẾT NỐI MONGODB ATLAS (tái sử dụng connection cho Vercel Serverless)
 // =========================================================================
 let cachedDb = null;
+let backfillDone = false;
+
 async function connectDB() {
   if (cachedDb && mongoose.connection.readyState === 1) return cachedDb;
   if (!MONGODB_URI) throw new Error("Thiếu biến môi trường MONGODB_URI");
@@ -78,6 +80,18 @@ const deviceSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+// Sổ lịch sử mã phao vĩnh viễn: KHÔNG BAO GIỜ tái sử dụng mã đã từng tạo
+const deviceCodeRegistrySchema = new mongoose.Schema(
+  {
+    device_id: { type: String, required: true, unique: true, uppercase: true, trim: true },
+    seq: { type: Number, required: true, index: true },
+    status: { type: String, enum: ["active", "deleted"], default: "active" },
+    createdAt: { type: Date, default: Date.now },
+    deletedAt: { type: Date, default: null },
+  },
+  { versionKey: false }
+);
+
 const telemetrySchema = new mongoose.Schema(
   {
     device_id: { type: String, required: true, index: true, uppercase: true, trim: true },
@@ -123,9 +137,29 @@ const simUsageLogSchema = new mongoose.Schema(
 
 const User = mongoose.models.User || mongoose.model("User", userSchema);
 const Device = mongoose.models.Device || mongoose.model("Device", deviceSchema);
+const DeviceCodeRegistry =
+  mongoose.models.DeviceCodeRegistry || mongoose.model("DeviceCodeRegistry", deviceCodeRegistrySchema);
 const Telemetry = mongoose.models.Telemetry || mongoose.model("Telemetry", telemetrySchema);
 const SimPlan = mongoose.models.SimPlan || mongoose.model("SimPlan", simPlanSchema);
 const SimUsageLog = mongoose.models.SimUsageLog || mongoose.model("SimUsageLog", simUsageLogSchema);
+
+// Đồng bộ ngược các mã phao cũ đang có trong devices vào sổ vĩnh viễn
+async function backfillDeviceCodeRegistry() {
+  if (backfillDone) return;
+  const devices = await Device.find({}, { device_id: 1 }).lean();
+  for (const d of devices) {
+    const id = String(d.device_id || "").toUpperCase().trim();
+    if (!id) continue;
+    const m = /^PHAO0*(\d+)$/i.exec(id);
+    const seq = m ? Number(m[1]) : 0;
+    await DeviceCodeRegistry.updateOne(
+      { device_id: id },
+      { $setOnInsert: { device_id: id, seq, status: "active", createdAt: new Date() } },
+      { upsert: true }
+    );
+  }
+  backfillDone = true;
+}
 
 // =========================================================================
 // 3. MIDDLEWARE XÁC THỰC & PHÂN QUYỀN (RBAC)
@@ -194,6 +228,7 @@ function requireDeviceAccess(paramName = "device_id") {
 app.use("/api", async (_req, res, next) => {
   try {
     await connectDB();
+    await backfillDeviceCodeRegistry();
     return next();
   } catch (err) {
     return res.status(500).json({ ok: false, message: `Lỗi kết nối MongoDB: ${err.message}` });
@@ -221,7 +256,6 @@ app.post("/api/auth/login", async (req, res) => {
   }
 
   const isAdmin = user.role === "admin";
-
   if (!isAdmin && user.lockUntil && new Date(user.lockUntil).getTime() > Date.now()) {
     const minsLeft = Math.ceil((new Date(user.lockUntil).getTime() - Date.now()) / 60000);
     return res.status(423).json({
@@ -235,7 +269,6 @@ app.post("/api/auth/login", async (req, res) => {
     if (isAdmin) {
       return res.status(401).json({ ok: false, message: "Sai mật khẩu." });
     }
-
     user.failedLoginAttempts = Number(user.failedLoginAttempts || 0) + 1;
     if (user.failedLoginAttempts >= MAX_FAILED_LOGINS) {
       user.lockUntil = new Date(Date.now() + LOCK_MINUTES * 60 * 1000);
@@ -399,8 +432,23 @@ app.delete("/api/users/:id", authRequired, requireRole("admin"), async (req, res
 });
 
 // =========================================================================
-// 7. ĐA THIẾT BỊ / ĐA AO (CRUD ĐẦY ĐỦ) & CẤU HÌNH
+// 7. ĐA THIẾT BỊ / ĐA AO (CRUD + MÃ PHAO TỰ SINH KHÔNG TÁI SỬ DỤNG)
 // =========================================================================
+app.get("/api/devices/next-code", authRequired, requireRole("admin"), async (_req, res) => {
+  const [lastReg, allDevices] = await Promise.all([
+    DeviceCodeRegistry.findOne().sort({ seq: -1 }).lean(),
+    Device.find({}, { device_id: 1 }).lean(),
+  ]);
+  let maxSeq = Number(lastReg?.seq || 0);
+  for (const d of allDevices) {
+    const m = /^PHAO0*(\d+)$/i.exec(String(d.device_id || ""));
+    if (m) maxSeq = Math.max(maxSeq, Number(m[1]));
+  }
+  const nextSeq = maxSeq + 1;
+  const device_id = `PHAO${String(nextSeq).padStart(3, "0")}`;
+  return res.json({ ok: true, device_id, seq: nextSeq });
+});
+
 app.get("/api/devices", authRequired, async (req, res) => {
   const query = req.user.role === "admin"
     ? {}
@@ -415,22 +463,35 @@ app.post("/api/devices", authRequired, requireRole("admin"), async (req, res) =>
     return res.status(400).json({ ok: false, message: "Thiếu device_id hoặc pondName." });
   }
   const id = String(device_id).toUpperCase().trim();
-  const device = await Device.findOneAndUpdate(
-    { device_id: id },
-    {
-      $setOnInsert: { device_id: id },
-      $set: {
-        pondName: String(pondName).trim(),
-        areaCode: String(areaCode || "KHU_A").trim(),
-        intervalSec: Number(intervalSec || 5),
-        ...(typeof telegramChat === "string" ? { telegramChat: telegramChat.trim() } : {}),
-        ...(typeof reportEveryHours === "number" ? { reportEveryHours } : {}),
-        ...(typeof isLocked === "boolean" ? { isLocked } : {}),
-        ...(thresholds ? { thresholds } : {}),
-      },
-    },
-    { upsert: true, new: true }
-  ).lean();
+
+  // Chặn tuyệt đối tái sử dụng mã đã từng tạo (kể cả mã đã xóa)
+  const [existedRegistry, existedDevice] = await Promise.all([
+    DeviceCodeRegistry.findOne({ device_id: id }).lean(),
+    Device.findOne({ device_id: id }).lean(),
+  ]);
+  if (existedRegistry || existedDevice) {
+    return res.status(409).json({
+      ok: false,
+      message: `Mã phao ${id} đã từng được sử dụng. Hệ thống không cho phép tái sử dụng mã.`,
+    });
+  }
+
+  const seqMatch = /^PHAO0*(\d+)$/i.exec(id);
+  const lastReg = await DeviceCodeRegistry.findOne().sort({ seq: -1 }).lean();
+  const seq = seqMatch ? Number(seqMatch[1]) : Number(lastReg?.seq || 0) + 1;
+
+  await DeviceCodeRegistry.create({ device_id: id, seq, status: "active", createdAt: new Date() });
+
+  const device = await Device.create({
+    device_id: id,
+    pondName: String(pondName).trim(),
+    areaCode: String(areaCode || "KHU_A").trim(),
+    intervalSec: Number(intervalSec || 5),
+    ...(typeof telegramChat === "string" ? { telegramChat: telegramChat.trim() } : {}),
+    ...(typeof reportEveryHours === "number" ? { reportEveryHours } : {}),
+    ...(typeof isLocked === "boolean" ? { isLocked } : {}),
+    ...(thresholds ? { thresholds } : {}),
+  });
 
   await SimPlan.updateOne({ device_id: id }, { $setOnInsert: { device_id: id } }, { upsert: true });
 
@@ -466,6 +527,13 @@ app.delete("/api/devices/:device_id", authRequired, requireRole("admin"), async 
 
   await Device.deleteOne({ device_id: id });
   await User.updateMany({ assignedDevices: id }, { $pull: { assignedDevices: id } });
+
+  // Giữ nguyên mã trong sổ vĩnh viễn và đánh dấu deleted
+  await DeviceCodeRegistry.updateOne(
+    { device_id: id },
+    { $set: { status: "deleted", deletedAt: new Date() }, $setOnInsert: { seq: 0, createdAt: new Date() } },
+    { upsert: true }
+  );
 
   let deletedTelemetry = 0;
   let deletedSim = 0;
