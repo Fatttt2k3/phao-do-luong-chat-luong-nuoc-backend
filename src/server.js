@@ -18,6 +18,7 @@ const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
 
 const MAX_FAILED_LOGINS = 5;
 const LOCK_MINUTES = 10;
+const ALERT_COOLDOWN_MS = 20 * 60 * 1000;
 
 // =========================================================================
 // 1. KẾT NỐI MONGODB ATLAS (tái sử dụng connection cho Vercel Serverless)
@@ -65,6 +66,7 @@ const deviceSchema = new mongoose.Schema(
     telegramChat: { type: String, default: "" },
     reportEveryHours: { type: Number, default: 6, min: 1, max: 24 },
     isLocked: { type: Boolean, default: false },
+    lastAutoAlertAt: { type: Date, default: null },
     thresholds: {
       temp_c: { type: thresholdItemSchema, default: () => ({ min: 25, max: 32 }) },
       ph: { type: thresholdItemSchema, default: () => ({ min: 6.5, max: 8.5 }) },
@@ -171,6 +173,24 @@ function canAccessDevice(user, deviceId) {
   return Array.isArray(user.assignedDevices) && user.assignedDevices.map((d) => d.toUpperCase()).includes(target);
 }
 
+function requireDeviceAccess(paramName = "device_id") {
+  return (req, res, next) => {
+    const rawId =
+      req.params?.[paramName] ??
+      req.query?.[paramName] ??
+      req.body?.[paramName] ??
+      "";
+    const deviceId = String(rawId || "").toUpperCase().trim();
+    if (!deviceId) {
+      return res.status(400).json({ ok: false, message: "Thiếu device_id." });
+    }
+    if (!canAccessDevice(req.user, deviceId)) {
+      return res.status(403).json({ ok: false, message: "Bạn không có quyền truy cập thiết bị này." });
+    }
+    return next();
+  };
+}
+
 app.use("/api", async (_req, res, next) => {
   try {
     await connectDB();
@@ -188,7 +208,7 @@ app.get("/api/health", (_req, res) => {
 });
 
 // =========================================================================
-// 5. AUTH: ĐĂNG NHẬP (KHÔNG 2FA, KHÔNG KHÓA ADMIN)
+// 5. AUTH: ĐĂNG NHẬP & ĐỔI MẬT KHẨU CÁ NHÂN
 // =========================================================================
 app.post("/api/auth/login", async (req, res) => {
   const { username, password } = req.body || {};
@@ -257,6 +277,33 @@ app.get("/api/auth/me", authRequired, async (req, res) => {
   const user = await User.findById(req.user.sub).select("-passwordHash").lean();
   if (!user) return res.status(404).json({ ok: false, message: "Không tìm thấy người dùng." });
   return res.json({ ok: true, user });
+});
+
+app.post("/api/auth/change-password", authRequired, async (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (!currentPassword || !newPassword) {
+    return res.status(400).json({ ok: false, message: "Vui lòng nhập mật khẩu hiện tại và mật khẩu mới." });
+  }
+  if (String(newPassword).length < 6) {
+    return res.status(400).json({ ok: false, message: "Mật khẩu mới phải có tối thiểu 6 ký tự." });
+  }
+  if (String(currentPassword) === String(newPassword)) {
+    return res.status(400).json({ ok: false, message: "Mật khẩu mới phải khác mật khẩu hiện tại." });
+  }
+
+  const user = await User.findById(req.user.sub);
+  if (!user || !user.isActive) {
+    return res.status(404).json({ ok: false, message: "Không tìm thấy tài khoản hoặc tài khoản đã bị khóa." });
+  }
+
+  const match = await bcrypt.compare(String(currentPassword), user.passwordHash);
+  if (!match) {
+    return res.status(401).json({ ok: false, message: "Mật khẩu hiện tại không đúng." });
+  }
+
+  user.passwordHash = await bcrypt.hash(String(newPassword), 10);
+  await user.save();
+  return res.json({ ok: true, message: "Đổi mật khẩu thành công." });
 });
 
 // =========================================================================
@@ -457,17 +504,16 @@ app.get("/api/devices/overview", authRequired, async (req, res) => {
   res.json({ ok: true, data: overview });
 });
 
-app.get("/api/config", async (req, res) => {
-  const deviceId = String(req.query.device_id || "PHAO_01").toUpperCase().trim();
+app.get("/api/config", authRequired, requireDeviceAccess("device_id"), async (req, res) => {
+  const deviceId = String(req.query.device_id || "").toUpperCase().trim();
   const device = await Device.findOne({ device_id: deviceId }).lean();
   if (!device) return res.json({ ok: true, data: null });
   return res.json({ ok: true, data: device });
 });
 
-app.put("/api/config", async (req, res) => {
+app.put("/api/config", authRequired, requireRole("admin", "operator"), requireDeviceAccess("device_id"), async (req, res) => {
   const { device_id, pondName, intervalSec, telegramChat, reportEveryHours, thresholds } = req.body || {};
-  if (!device_id) return res.status(400).json({ ok: false, message: "Thiếu device_id." });
-  const id = String(device_id).toUpperCase().trim();
+  const id = String(device_id || "").toUpperCase().trim();
   const update = {};
   if (typeof pondName === "string" && pondName.trim()) update.pondName = pondName.trim();
   if (typeof intervalSec === "number" && intervalSec >= 5) update.intervalSec = intervalSec;
@@ -484,10 +530,56 @@ app.put("/api/config", async (req, res) => {
 });
 
 // =========================================================================
-// 8. TELEMETRY
+// 8. TELEMETRY & AUTO ALERT
 // =========================================================================
-app.get("/api/telemetry", async (req, res) => {
-  const deviceId = String(req.query.device_id || "PHAO_01").toUpperCase().trim();
+async function maybeSendAutoTelegramAlert(dev, latestDoc) {
+  if (!TELEGRAM_BOT_TOKEN || !dev || !latestDoc) return { triggered: false };
+  const chatId = (dev.telegramChat || TELEGRAM_DEFAULT_CHAT_ID || "").trim();
+  if (!chatId) return { triggered: false };
+
+  const th = dev.thresholds || {};
+  const breaches = [];
+  for (const [key, label, unit] of [
+    ["temp_c", "Nhiệt độ", "°C"],
+    ["ph", "Độ pH", "pH"],
+    ["tds_ppm", "TDS", "ppm"],
+    ["turbidity_ntu", "Độ đục", "NTU"],
+  ]) {
+    const val = Number(latestDoc[key]);
+    const item = th[key];
+    if (item && Number.isFinite(val) && (val < item.min || val > item.max)) {
+      breaches.push(`${label}: ${val} ${unit} (${item.min}–${item.max})`);
+    }
+  }
+  if (!breaches.length) return { triggered: false };
+
+  const cutoff = new Date(Date.now() - ALERT_COOLDOWN_MS);
+  const locked = await Device.findOneAndUpdate(
+    {
+      device_id: dev.device_id,
+      $or: [{ lastAutoAlertAt: null }, { lastAutoAlertAt: { $exists: false } }, { lastAutoAlertAt: { $lte: cutoff } }],
+    },
+    { $set: { lastAutoAlertAt: new Date() } },
+    { new: true }
+  );
+  if (!locked) return { triggered: false, reason: "cooldown" };
+
+  const text = [
+    `🚨 TỰ ĐỘNG CẢNH BÁO — ${dev.pondName || dev.device_id} (${dev.device_id})`,
+    `Vượt ngưỡng: ${breaches.join(" | ")}`,
+    `Thời gian: ${new Date(latestDoc.timestamp).toLocaleString("vi-VN", { hour12: false })}`,
+  ].join("\n");
+
+  await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id: chatId, text }),
+  });
+  return { triggered: true };
+}
+
+app.get("/api/telemetry", authRequired, requireDeviceAccess("device_id"), async (req, res) => {
+  const deviceId = String(req.query.device_id || "").toUpperCase().trim();
   const limit = Math.min(1000, Math.max(1, Number(req.query.limit || 200)));
   const rows = await Telemetry.find({ device_id: deviceId }).sort({ timestamp: -1 }).limit(limit).lean();
   res.json({ ok: true, data: rows.reverse() });
@@ -510,11 +602,11 @@ app.post("/api/telemetry", async (req, res) => {
     net_bytes_rx: Number(net_bytes_rx || 0),
   });
 
-  await Device.updateOne(
+  const dev = await Device.findOneAndUpdate(
     { device_id: id },
     { $set: { lastSeenAt: new Date() }, $setOnInsert: { pondName: id } },
-    { upsert: true }
-  );
+    { upsert: true, new: true }
+  ).lean();
 
   const measuredBytes = Number(net_bytes_tx || 0) + Number(net_bytes_rx || 0);
   const deltaMb = measuredBytes > 0 ? measuredBytes / (1024 * 1024) : 0.004;
@@ -534,15 +626,12 @@ app.post("/api/telemetry", async (req, res) => {
     });
   }
 
+  maybeSendAutoTelegramAlert(dev, doc).catch(() => {});
   return res.status(201).json({ ok: true, data: doc });
 });
 
-app.delete("/api/telemetry", authRequired, requireRole("admin", "operator"), async (req, res) => {
+app.delete("/api/telemetry", authRequired, requireRole("admin", "operator"), requireDeviceAccess("device_id"), async (req, res) => {
   const deviceId = String(req.query.device_id || "").toUpperCase().trim();
-  if (!deviceId) return res.status(400).json({ ok: false, message: "Thiếu device_id." });
-  if (!canAccessDevice(req.user, deviceId)) {
-    return res.status(403).json({ ok: false, message: "Bạn không có quyền xóa dữ liệu của thiết bị này." });
-  }
   const result = await Telemetry.deleteMany({ device_id: deviceId });
   return res.json({ ok: true, deletedCount: result.deletedCount || 0 });
 });
@@ -550,20 +639,27 @@ app.delete("/api/telemetry", authRequired, requireRole("admin", "operator"), asy
 // =========================================================================
 // 9. QUẢN LÝ SIM 4G & DUNG LƯỢNG GÓI CƯỚC
 // =========================================================================
-app.get("/api/sim", async (req, res) => {
+app.get("/api/sim", authRequired, async (req, res) => {
   const deviceId = req.query.device_id ? String(req.query.device_id).toUpperCase().trim() : null;
   if (deviceId) {
+    if (!canAccessDevice(req.user, deviceId)) {
+      return res.status(403).json({ ok: false, message: "Bạn không có quyền xem SIM của thiết bị này." });
+    }
     const sim = await SimPlan.findOne({ device_id: deviceId }).lean();
     return res.json({ ok: true, data: sim });
   }
-  const sims = await SimPlan.find().sort({ device_id: 1 }).lean();
+  if (req.user.role === "admin") {
+    const sims = await SimPlan.find().sort({ device_id: 1 }).lean();
+    return res.json({ ok: true, data: sims });
+  }
+  const allowed = (req.user.assignedDevices || []).map((d) => String(d).toUpperCase());
+  const sims = await SimPlan.find({ device_id: { $in: allowed } }).sort({ device_id: 1 }).lean();
   return res.json({ ok: true, data: sims });
 });
 
-app.put("/api/sim", async (req, res) => {
+app.put("/api/sim", authRequired, requireRole("admin", "operator"), requireDeviceAccess("device_id"), async (req, res) => {
   const { device_id, phone, carrier, planName, quotaMb, usedMb, warnPct, resetDay } = req.body || {};
-  if (!device_id) return res.status(400).json({ ok: false, message: "Thiếu device_id." });
-  const id = String(device_id).toUpperCase().trim();
+  const id = String(device_id || "").toUpperCase().trim();
   const update = { lastSyncedAt: new Date() };
   if (typeof phone === "string") update.phone = phone.trim();
   if (typeof carrier === "string") update.carrier = carrier.trim();
@@ -581,12 +677,12 @@ app.put("/api/sim", async (req, res) => {
   return res.json({ ok: true, data: sim });
 });
 
-app.post("/api/sim/usage", async (req, res) => {
+app.post("/api/sim/usage", authRequired, requireRole("admin", "operator"), requireDeviceAccess("device_id"), async (req, res) => {
   const { device_id, deltaMb, source } = req.body || {};
-  if (!device_id || typeof deltaMb !== "number" || deltaMb < 0) {
-    return res.status(400).json({ ok: false, message: "Thiếu device_id hoặc deltaMb không hợp lệ." });
+  if (typeof deltaMb !== "number" || deltaMb < 0) {
+    return res.status(400).json({ ok: false, message: "deltaMb không hợp lệ." });
   }
-  const id = String(device_id).toUpperCase().trim();
+  const id = String(device_id || "").toUpperCase().trim();
   const sim = await SimPlan.findOneAndUpdate(
     { device_id: id },
     { $inc: { usedMb: deltaMb }, $set: { lastSyncedAt: new Date() }, $setOnInsert: { device_id: id } },
@@ -604,10 +700,8 @@ app.post("/api/sim/usage", async (req, res) => {
   return res.json({ ok: true, data: sim });
 });
 
-app.post("/api/sim/reset", async (req, res) => {
-  const { device_id } = req.body || {};
-  if (!device_id) return res.status(400).json({ ok: false, message: "Thiếu device_id." });
-  const id = String(device_id).toUpperCase().trim();
+app.post("/api/sim/reset", authRequired, requireRole("admin", "operator"), requireDeviceAccess("device_id"), async (req, res) => {
+  const id = String(req.body?.device_id || "").toUpperCase().trim();
   const sim = await SimPlan.findOneAndUpdate(
     { device_id: id },
     { $set: { usedMb: 0, cycleStartAt: new Date(), lastSyncedAt: new Date() } },
@@ -648,14 +742,12 @@ function buildRuleDiagnosis(dev, rows) {
 
   const breaches = [];
   const actions = [];
-  const checks = [
+  for (const [key, label, unit] of [
     ["temp_c", "Nhiệt độ", "°C"],
     ["ph", "Độ pH", "pH"],
     ["tds_ppm", "TDS", "ppm"],
     ["turbidity_ntu", "Độ đục", "NTU"],
-  ];
-
-  for (const [key, label, unit] of checks) {
+  ]) {
     const val = Number(latest[key]);
     const th = thresholds[key];
     if (th && (val < th.min || val > th.max)) {
@@ -667,15 +759,13 @@ function buildRuleDiagnosis(dev, rows) {
   return {
     risk_level: breaches.length > 0 ? "danger" : "normal",
     summary: `Mẫu mới nhất: ${latest.temp_c}°C, pH ${latest.ph}, TDS ${latest.tds_ppm} ppm, Độ đục ${latest.turbidity_ntu} NTU.`,
-    diagnosis: breaches.length
-      ? `Phát hiện vượt ngưỡng tại: ${breaches.join("; ")}.`
-      : "Tất cả thông số nằm trong ngưỡng an toàn.",
+    diagnosis: breaches.length ? `Phát hiện vượt ngưỡng tại: ${breaches.join("; ")}.` : "Tất cả thông số nằm trong ngưỡng an toàn.",
     actions: actions.length ? actions : ["Duy trì sục khí và theo dõi chu kỳ đo hiện tại."],
   };
 }
 
-app.get("/api/ai/diagnose", async (req, res) => {
-  const deviceId = String(req.query.device_id || "PHAO_01").toUpperCase().trim();
+app.get("/api/ai/diagnose", authRequired, requireDeviceAccess("device_id"), async (req, res) => {
+  const deviceId = String(req.query.device_id || "").toUpperCase().trim();
   const [dev, rows] = await Promise.all([
     Device.findOne({ device_id: deviceId }).lean(),
     Telemetry.find({ device_id: deviceId }).sort({ timestamp: -1 }).limit(15).lean(),
@@ -722,10 +812,10 @@ app.get("/api/ai/diagnose", async (req, res) => {
   }
 });
 
-app.post("/api/telegram/alert", async (req, res) => {
+app.post("/api/telegram/alert", authRequired, requireDeviceAccess("device_id"), async (req, res) => {
   try {
     const { device_id, type = "report", diagnosis } = req.body || {};
-    const id = String(device_id || "PHAO_01").toUpperCase().trim();
+    const id = String(device_id || "").toUpperCase().trim();
 
     const [dev, rows, sim] = await Promise.all([
       Device.findOne({ device_id: id }).lean(),
@@ -746,20 +836,14 @@ app.post("/api/telegram/alert", async (req, res) => {
 
     const lines = [
       header,
-      latest
-        ? `🌡 ${latest.temp_c}°C | 🧪 pH ${latest.ph} | 💧 TDS ${latest.tds_ppm} ppm | 🌫 Đục ${latest.turbidity_ntu} NTU`
-        : "Chưa có mẫu đo mới nhất.",
+      latest ? `🌡 ${latest.temp_c}°C | 🧪 pH ${latest.ph} | 💧 TDS ${latest.tds_ppm} ppm | 🌫 Đục ${latest.turbidity_ntu} NTU` : "Chưa có mẫu đo mới nhất.",
       sim ? `📶 SIM 4G (${sim.planName}): ${Number(sim.usedMb || 0).toFixed(1)}/${sim.quotaMb} MB` : null,
       diagData?.summary ? `📋 ${diagData.summary}` : null,
       diagData?.diagnosis ? `🩺 ${diagData.diagnosis}` : null,
     ].filter(Boolean);
 
     if (!TELEGRAM_BOT_TOKEN || !chatId) {
-      return res.status(200).json({
-        ok: true,
-        sent: { ok: false, reason: "Thiếu TELEGRAM_BOT_TOKEN hoặc telegramChat" },
-        diagnosis: diagData,
-      });
+      return res.status(200).json({ ok: true, sent: { ok: false, reason: "Thiếu TELEGRAM_BOT_TOKEN hoặc telegramChat" }, diagnosis: diagData });
     }
 
     const tgRes = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
@@ -769,11 +853,7 @@ app.post("/api/telegram/alert", async (req, res) => {
     });
     const tgJson = await tgRes.json().catch(() => ({}));
 
-    return res.status(200).json({
-      ok: true,
-      sent: { ok: Boolean(tgRes.ok && tgJson.ok), reason: tgJson.description || null },
-      diagnosis: diagData,
-    });
+    return res.status(200).json({ ok: true, sent: { ok: Boolean(tgRes.ok && tgJson.ok), reason: tgJson.description || null }, diagnosis: diagData });
   } catch (err) {
     return res.status(500).json({ ok: false, message: err.message });
   }
